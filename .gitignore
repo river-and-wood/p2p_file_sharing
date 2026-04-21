@@ -1,0 +1,6 @@
+build/
+.p2p/
+downloads/
+*.p2pmeta
+*.partial
+.codex
