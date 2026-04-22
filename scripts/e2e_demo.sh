@@ -66,7 +66,7 @@ if [[ "$TLS_ENABLED" == "1" || "$TLS_ENABLED" == "true" ]]; then
   TLS_NODE_ARGS=(--tls true --tls-verify-peer "$TLS_VERIFY_PEER" --cert-file "$CERT_DIR/node-cert.pem" --key-file "$CERT_DIR/node-key.pem" --ca-file "$CERT_DIR/ca-cert.pem")
 fi
 
-./bootstrap_server --host 127.0.0.1 --port "$TRACKER_PORT" --udp-port "$TRACKER_UDP_PORT" "${TLS_TRACKER_ARGS[@]}" > tracker.log 2>&1 &
+./bootstrap_server --host 127.0.0.1 --port "$TRACKER_PORT" --udp-port "$TRACKER_UDP_PORT" --auth-key "$AUTH_KEY" "${TLS_TRACKER_ARGS[@]}" > tracker.log 2>&1 &
 TPID=$!
 
 ./p2p_node seed \

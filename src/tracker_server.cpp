@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <ctime>
 #include <deque>
 #include <iostream>
@@ -40,6 +41,102 @@ struct PeerRecord {
 bool parse_bool_str(const std::string &v) {
     return v == "1" || v == "true" || v == "TRUE" || v == "yes" || v == "on";
 }
+
+std::string make_tracker_auth_token(
+    const std::string &secret_key,
+    const std::string &action,
+    const std::string &node_id,
+    std::int64_t ts_sec,
+    const std::string &nonce,
+    const std::string &payload) {
+    return p2p::hmac_sha256_hex(
+        secret_key,
+        action + "|" + node_id + "|" + std::to_string(ts_sec) + "|" + nonce + "|" + payload);
+}
+
+class ReplayCache {
+public:
+    explicit ReplayCache(std::int64_t ttl_sec, std::size_t max_entries = 200000)
+        : ttl_sec_(std::max<std::int64_t>(10, ttl_sec)),
+          max_entries_(std::max<std::size_t>(1000, max_entries)) {}
+
+    bool allow_and_store(const std::string &key, std::int64_t ts_sec) {
+        if (key.empty() || key.size() > 256) {
+            return false;
+        }
+        const std::int64_t now = p2p::unix_timestamp_sec();
+        const std::int64_t min_ts = now - ttl_sec_;
+        const std::int64_t max_ts = now + ttl_sec_;
+        if (ts_sec < min_ts || ts_sec > max_ts) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        cleanup_locked(now);
+        auto it = seen_.find(key);
+        if (it != seen_.end()) {
+            return false;
+        }
+        while (seen_.size() >= max_entries_ && !order_.empty()) {
+            const auto victim = order_.front();
+            order_.pop_front();
+            seen_.erase(victim);
+        }
+        seen_[key] = now;
+        order_.push_back(key);
+        return true;
+    }
+
+private:
+    void cleanup_locked(std::int64_t now) {
+        while (!order_.empty()) {
+            const auto &front = order_.front();
+            auto it = seen_.find(front);
+            if (it == seen_.end()) {
+                order_.pop_front();
+                continue;
+            }
+            if ((now - it->second) <= ttl_sec_) {
+                break;
+            }
+            seen_.erase(it);
+            order_.pop_front();
+        }
+    }
+
+    std::int64_t ttl_sec_;
+    std::size_t max_entries_;
+    std::mutex mu_;
+    std::unordered_map<std::string, std::int64_t> seen_;
+    std::deque<std::string> order_;
+};
+
+class TrackerAuthenticator {
+public:
+    explicit TrackerAuthenticator(std::string secret_key, std::int64_t ttl_sec = 120)
+        : secret_key_(std::move(secret_key)),
+          replay_(ttl_sec) {}
+
+    bool verify(
+        const std::string &action,
+        const std::string &node_id,
+        std::int64_t ts_sec,
+        const std::string &nonce,
+        const std::string &token,
+        const std::string &payload) {
+        if (node_id.empty() || nonce.empty() || token.empty() || secret_key_.empty()) {
+            return false;
+        }
+        const auto expected = make_tracker_auth_token(secret_key_, action, node_id, ts_sec, nonce, payload);
+        if (expected != token) {
+            return false;
+        }
+        return replay_.allow_and_store(node_id + "|" + nonce, ts_sec);
+    }
+
+private:
+    std::string secret_key_;
+    ReplayCache replay_;
+};
 
 class TrackerState {
 public:
@@ -169,6 +266,7 @@ void signal_handler(int) {
 void handle_client(
     int cfd,
     TrackerState &state,
+    TrackerAuthenticator &auth,
     std::atomic<int> &active_connections,
     bool tls_enabled,
     SSL_CTX *ssl_ctx) {
@@ -227,24 +325,36 @@ void handle_client(
             int port = 0;
             std::string files_csv;
             int udp_port = 0;
-            iss >> id >> ip >> port >> files_csv;
-            if (id.empty() || ip.empty() || port <= 0 || files_csv.empty()) {
+            std::int64_t ts = 0;
+            std::string nonce;
+            std::string auth_token;
+            iss >> id >> ip >> port >> files_csv >> udp_port >> ts >> nonce >> auth_token;
+            if (id.empty() || ip.empty() || port <= 0 || files_csv.empty() || udp_port <= 0) {
                 send_line_any("ERR invalid REGISTER usage");
                 continue;
             }
-            if (!(iss >> udp_port)) {
-                udp_port = port;
+            const std::string payload = ip + "|" + std::to_string(port) + "|" + files_csv + "|" + std::to_string(udp_port);
+            if (!auth.verify("REGISTER", id, ts, nonce, auth_token, payload)) {
+                send_line_any("ERR auth_failed");
+                continue;
             }
             auto files = p2p::split(files_csv, ',');
             state.register_peer(id, ip, port, udp_port, remote_ip, files);
-            const auto token = state.stun_token_of(id);
-            send_line_any("OK " + token);
+            const auto stun_token = state.stun_token_of(id);
+            send_line_any("OK " + stun_token);
             continue;
         }
 
         if (cmd == "PING") {
             std::string id;
-            iss >> id;
+            std::int64_t ts = 0;
+            std::string nonce;
+            std::string token;
+            iss >> id >> ts >> nonce >> token;
+            if (!auth.verify("PING", id, ts, nonce, token, "")) {
+                send_line_any("ERR auth_failed");
+                continue;
+            }
             bool ok = state.ping(id, remote_ip);
             send_line_any(ok ? "OK" : "ERR unknown peer");
             continue;
@@ -254,9 +364,16 @@ void handle_client(
             std::string exclude_id;
             std::string meta_id;
             int limit = 20;
-            iss >> exclude_id >> meta_id >> limit;
+            std::int64_t ts = 0;
+            std::string nonce;
+            std::string token;
+            iss >> exclude_id >> meta_id >> limit >> ts >> nonce >> token;
             if (exclude_id.empty() || meta_id.empty() || limit <= 0) {
                 send_line_any("ERR invalid GET_PEERS usage");
+                continue;
+            }
+            if (!auth.verify("GET_PEERS", exclude_id, ts, nonce, token, meta_id + "|" + std::to_string(limit))) {
+                send_line_any("ERR auth_failed");
                 continue;
             }
             limit = std::min(limit, 200);
@@ -291,6 +408,7 @@ struct Options {
     std::string cert_file{};
     std::string key_file{};
     std::string ca_file{};
+    std::string auth_key{};
 };
 
 Options parse_args(int argc, char **argv) {
@@ -323,6 +441,8 @@ Options parse_args(int argc, char **argv) {
             opt.key_file = next();
         } else if (a == "--ca-file") {
             opt.ca_file = next();
+        } else if (a == "--auth-key") {
+            opt.auth_key = next();
         } else {
             throw std::runtime_error("unknown arg: " + a);
         }
@@ -413,8 +533,12 @@ int main(int argc, char **argv) {
         if (opt.udp_port <= 0) {
             opt.udp_port = opt.port;
         }
+        if (opt.auth_key.empty()) {
+            throw std::runtime_error("tracker requires non-empty --auth-key");
+        }
 
         TrackerState state(opt.ttl);
+        TrackerAuthenticator auth(opt.auth_key);
 
         std::signal(SIGINT, signal_handler);
         std::signal(SIGTERM, signal_handler);
@@ -512,7 +636,7 @@ int main(int argc, char **argv) {
             WorkerRec rec;
             rec.done = done;
             rec.th = std::thread([&, cfd, done]() {
-                handle_client(cfd, state, active_connections, opt.tls, ssl_ctx);
+                handle_client(cfd, state, auth, active_connections, opt.tls, ssl_ctx);
                 done->store(true, std::memory_order_release);
             });
             std::lock_guard<std::mutex> lk(workers_mu);

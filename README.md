@@ -106,7 +106,8 @@ BASE_PORT=30000 ./scripts/regression_suite.sh
 1. 启动 Tracker
 
 ```bash
-./build/bootstrap_server --host 0.0.0.0 --port 6881 --udp-port 6881 --max-connections 512
+./build/bootstrap_server --host 0.0.0.0 --port 6881 --udp-port 6881 --max-connections 512 \
+  --auth-key demo_auth_key
 ```
 
 2. 创建元数据（在种子节点执行）
@@ -185,9 +186,9 @@ curl http://127.0.0.1:8081/stats
 
 Tracker 协议（文本行）：
 
-- `REGISTER <id> <ip> <port> <meta_id1,meta_id2,...> <udp_port>`
-- `GET_PEERS <exclude_id> <meta_id> <limit>`
-- `PING <id>`
+- `REGISTER <id> <ip> <port> <meta_id1,meta_id2,...> <udp_port> <ts> <nonce> <token>`
+- `GET_PEERS <exclude_id> <meta_id> <limit> <ts> <nonce> <token>`
+- `PING <id> <ts> <nonce> <token>`
 - `GET_PEERS` 返回项：`id,ip,tcp_port,udp_ip,udp_port`（兼容旧 3/4 字段格式）
 
 Peer 协议（文本行）：
@@ -206,8 +207,10 @@ Tracker UDP STUN-like（节点与 Tracker）：
 - `STUN_REQUEST <node_id> <stun_token>`
 - `STUN_RESPONSE <public_ip> <public_port>`
 
-`token = HMAC_SHA256(auth_key, meta_id|node_id|ts|nonce)`。  
+Peer token：`HMAC_SHA256(auth_key, meta_id|node_id|ts|nonce)`。  
+Tracker token：`HMAC_SHA256(auth_key, action|node_id|ts|nonce|payload)`。  
 启用 `--tls true` 后，消息在 TLS 信道上传输。
+当 `--tls-verify-peer true` 时，客户端会校验证书链并校验目标主机名/IP（防止证书错配与中间人伪装）。
 
 下载节点支持 `--idle-timeout`（秒），当长时间无进展会报错退出，避免在“无可用种子”场景下无限等待。
 `seed/download` 必须传入非空 `--auth-key`。  

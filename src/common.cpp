@@ -8,6 +8,7 @@
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -376,6 +377,24 @@ bool ssl_write_all(SSL *ssl, const char *buf, std::size_t len) {
     }
     return true;
 }
+
+bool configure_tls_verify_target(SSL *ssl, const std::string &peer) {
+    if (ssl == nullptr || peer.empty()) {
+        return false;
+    }
+    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+    if (param == nullptr) {
+        return false;
+    }
+    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+
+    in_addr v4{};
+    in6_addr v6{};
+    if (inet_pton(AF_INET, peer.c_str(), &v4) == 1 || inet_pton(AF_INET6, peer.c_str(), &v6) == 1) {
+        return X509_VERIFY_PARAM_set1_ip_asc(param, peer.c_str()) == 1;
+    }
+    return X509_VERIFY_PARAM_set1_host(param, peer.c_str(), 0) == 1;
+}
 } // namespace
 
 bool send_line_ssl(SSL *ssl, const std::string &line) {
@@ -518,7 +537,17 @@ SSL *tls_connect(int fd, SSL_CTX *ctx, const std::string &sni_host) {
     if (!sni_host.empty()) {
         SSL_set_tlsext_host_name(ssl, sni_host.c_str());
     }
+    if (SSL_get_verify_mode(ssl) != SSL_VERIFY_NONE && !sni_host.empty()) {
+        if (!configure_tls_verify_target(ssl, sni_host)) {
+            SSL_free(ssl);
+            return nullptr;
+        }
+    }
     if (SSL_connect(ssl) != 1) {
+        SSL_free(ssl);
+        return nullptr;
+    }
+    if (SSL_get_verify_mode(ssl) != SSL_VERIFY_NONE && SSL_get_verify_result(ssl) != X509_V_OK) {
         SSL_free(ssl);
         return nullptr;
     }

@@ -368,6 +368,18 @@ std::string make_auth_token(
         meta_id + "|" + node_id + "|" + std::to_string(ts_sec) + "|" + nonce);
 }
 
+std::string make_tracker_auth_token(
+    const std::string &secret_key,
+    const std::string &action,
+    const std::string &node_id,
+    std::int64_t ts_sec,
+    const std::string &nonce,
+    const std::string &payload) {
+    return p2p::hmac_sha256_hex(
+        secret_key,
+        action + "|" + node_id + "|" + std::to_string(ts_sec) + "|" + nonce + "|" + payload);
+}
+
 class NonceCache {
 public:
     explicit NonceCache(std::int64_t ttl_sec, std::size_t max_entries = 200000)
@@ -379,7 +391,9 @@ public:
             return false;
         }
         const std::int64_t now = p2p::unix_timestamp_sec();
-        if (std::llabs(now - ts_sec) > ttl_sec_) {
+        const std::int64_t min_ts = now - ttl_sec_;
+        const std::int64_t max_ts = now + ttl_sec_;
+        if (ts_sec < min_ts || ts_sec > max_ts) {
             return false;
         }
         std::lock_guard<std::mutex> lk(mu_);
@@ -1140,28 +1154,41 @@ struct PeerEndpoint {
 
 class TrackerClient {
 public:
-    TrackerClient(std::string ip, int port, bool tls_enabled, SSL_CTX *tls_client_ctx)
-        : ip_(std::move(ip)), port_(port), tls_enabled_(tls_enabled), tls_client_ctx_(tls_client_ctx) {}
+    TrackerClient(std::string ip, int port, bool tls_enabled, SSL_CTX *tls_client_ctx, std::string auth_key)
+        : ip_(std::move(ip)),
+          port_(port),
+          tls_enabled_(tls_enabled),
+          tls_client_ctx_(tls_client_ctx),
+          auth_key_(std::move(auth_key)) {}
 
     bool register_peer(const std::string &id, const std::string &ip, int port, int udp_port, const std::vector<std::string> &files) {
         std::string files_csv = p2p::join(files, ',');
-        auto resp = rpc("REGISTER " + id + " " + ip + " " + std::to_string(port) + " " + files_csv + " " + std::to_string(udp_port));
+        const auto ts = p2p::unix_timestamp_sec();
+        const auto nonce = p2p::random_hex(12);
+        const std::string payload = ip + "|" + std::to_string(port) + "|" + files_csv + "|" + std::to_string(udp_port);
+        const auto req_token = make_tracker_auth_token(auth_key_, "REGISTER", id, ts, nonce, payload);
+        auto resp = rpc(
+            "REGISTER " + id + " " + ip + " " + std::to_string(port) + " " + files_csv + " " + std::to_string(udp_port) + " " +
+            std::to_string(ts) + " " + nonce + " " + req_token);
         std::istringstream iss(resp);
         std::string tag;
-        std::string token;
-        iss >> tag >> token;
+        std::string stun_token;
+        iss >> tag >> stun_token;
         if (tag != "OK") {
             return false;
         }
-        if (!token.empty()) {
+        if (!stun_token.empty()) {
             std::lock_guard<std::mutex> lk(token_mu_);
-            stun_token_ = token;
+            stun_token_ = stun_token;
         }
         return true;
     }
 
     bool ping(const std::string &id) {
-        auto resp = rpc("PING " + id);
+        const auto ts = p2p::unix_timestamp_sec();
+        const auto nonce = p2p::random_hex(12);
+        const auto token = make_tracker_auth_token(auth_key_, "PING", id, ts, nonce, "");
+        auto resp = rpc("PING " + id + " " + std::to_string(ts) + " " + nonce + " " + token);
         return resp.rfind("OK", 0) == 0;
     }
 
@@ -1171,7 +1198,12 @@ public:
     }
 
     std::vector<PeerEndpoint> get_peers(const std::string &exclude_id, const std::string &meta_id, int limit) {
-        auto resp = rpc("GET_PEERS " + exclude_id + " " + meta_id + " " + std::to_string(limit));
+        const auto ts = p2p::unix_timestamp_sec();
+        const auto nonce = p2p::random_hex(12);
+        const auto token = make_tracker_auth_token(
+            auth_key_, "GET_PEERS", exclude_id, ts, nonce, meta_id + "|" + std::to_string(limit));
+        auto resp = rpc(
+            "GET_PEERS " + exclude_id + " " + meta_id + " " + std::to_string(limit) + " " + std::to_string(ts) + " " + nonce + " " + token);
         std::istringstream iss(resp);
         std::string tag;
         int n = 0;
@@ -1244,6 +1276,7 @@ private:
     int port_;
     bool tls_enabled_{false};
     SSL_CTX *tls_client_ctx_{nullptr};
+    std::string auth_key_;
     mutable std::mutex token_mu_;
     std::string stun_token_;
 };
@@ -1805,7 +1838,7 @@ void run_seed(const ParsedArgs &args) {
     StatsHttpServer stats_server(&runtime, host, stats_port);
     stats_server.start_if_enabled();
 
-    TrackerClient tracker(tracker_ip, tracker_port, tls_options.enabled, tls_client_ctx.get());
+    TrackerClient tracker(tracker_ip, tracker_port, tls_options.enabled, tls_client_ctx.get(), auth_key);
     register_tracker_with_retry(tracker, node_id, advertise_ip, port, udp_port, meta.meta_id);
     nat_service.set_stun_token(tracker.stun_token_copy());
 
@@ -1920,7 +1953,7 @@ void run_download(const ParsedArgs &args) {
     StatsHttpServer stats_server(&runtime, host, stats_port);
     stats_server.start_if_enabled();
 
-    TrackerClient tracker(tracker_ip, tracker_port, tls_options.enabled, tls_client_ctx.get());
+    TrackerClient tracker(tracker_ip, tracker_port, tls_options.enabled, tls_client_ctx.get(), auth_key);
     register_tracker_with_retry(tracker, node_id, advertise_ip, port, udp_port, meta.meta_id);
     nat_service.set_stun_token(tracker.stun_token_copy());
 

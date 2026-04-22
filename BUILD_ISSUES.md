@@ -16,6 +16,10 @@
 | 9 | 默认安全策略偏宽松（`auth-key` 可空、TLS 默认不校验对端） | 参数默认值偏“演示友好”而非“安全优先” | `seed/download` 强制非空 `--auth-key`；`--tls-verify-peer` 默认改为 `true` | 已修复 |
 | 10 | 回归脚本固定端口，端口占用时会假失败 | `BASE_PORT` 固定，未探测端口可用性 | `regression_suite.sh` 改为自动选取空闲端口基准（支持手动覆盖 `BASE_PORT`） | 已修复 |
 | 11 | 部分环境（沙箱）本地端口绑定失败导致集成脚本假失败 | 运行环境限制，非业务逻辑错误 | 在 Debian 本机验证；回归脚本在真实环境已通过 | 已确认（环境限制） |
+| 12 | TLS 开启并校验证书时，客户端未做主机名/IP 绑定校验 | `tls_connect` 仅做握手与链校验，未设置 hostname/IP verify target | 在 `tls_connect` 增加 `X509_VERIFY_PARAM_set1_host/set1_ip_asc`，并在握手后校验 `SSL_get_verify_result` | 已修复 |
+| 13 | `malicious_peer_test` 可能出现“未真正命中恶意节点也通过” | 好/坏种子同时在线时调度非确定，坏节点可能未被请求 | 调整测试时序（先坏后好）并强制校验坏节点 `peer_failures > 0` | 已修复 |
+| 14 | 防重放时间窗校验存在极端整数溢出风险 | 使用 `llabs(now - ts)`，在构造极值时间戳时可能触发有符号溢出未定义行为 | 改为区间比较 `ts in [now-ttl, now+ttl]`，避免差值绝对值计算 | 已修复 |
+| 15 | Tracker 注册/心跳可被伪造（同名 `node_id` 覆盖） | Tracker 协议此前缺少请求鉴权与防重放 | `REGISTER/PING/GET_PEERS` 增加 `ts + nonce + HMAC`，Tracker 强制 `--auth-key` 并做 nonce 防重放 | 已修复 |
 
 ## 当前回归结论
 
@@ -32,3 +36,15 @@
 ```
 
 说明当前版本已覆盖核心功能、恶意节点场景、无种子超时场景，并通过构建与测试验收。
+
+## 剩余风险（待后续版本）
+
+1. 共享 `auth-key` 信任域较大
+   - 现状：同一 swarm 共享密钥，任一节点泄露即可伪造合法请求。
+   - 影响：身份不可细粒度追责，横向风险高。
+   - 建议：演进为每节点密钥或证书身份，Tracker 下发短期会话 token。
+
+2. 连接目标仍以 IPv4 字面量为主
+   - 现状：`connect_tcp` 依赖 `inet_pton`，对域名/IPv6 兼容有限。
+   - 影响：部署灵活性与跨网络兼容性受限。
+   - 建议：改为 `getaddrinfo` 多地址尝试并完善 IPv6 支持。

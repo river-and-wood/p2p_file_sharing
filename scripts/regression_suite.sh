@@ -6,7 +6,7 @@ cd "$ROOT_DIR"
 
 BASE_PORT="${BASE_PORT:-}"
 TLS_ENABLED="${TLS_ENABLED:-0}"
-TLS_VERIFY_PEER="${TLS_VERIFY_PEER:-0}"
+TLS_VERIFY_PEER="${TLS_VERIFY_PEER:-1}"
 
 if [[ -z "$BASE_PORT" ]]; then
   BASE_PORT="$(python3 - <<'PY'

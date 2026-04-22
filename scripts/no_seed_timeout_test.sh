@@ -50,7 +50,7 @@ cd "$DEMO_DIR"
 
 ./p2p_node create-meta --file ./demo.bin --chunk-size 131072 --out ./demo.p2pmeta --meta-secret "$META_SECRET"
 
-./bootstrap_server --host 127.0.0.1 --port "$TRACKER_PORT" --udp-port "$TRACKER_UDP_PORT" > tracker.log 2>&1 &
+./bootstrap_server --host 127.0.0.1 --port "$TRACKER_PORT" --udp-port "$TRACKER_UDP_PORT" --auth-key "$AUTH_KEY" > tracker.log 2>&1 &
 TPID=$!
 
 set +e

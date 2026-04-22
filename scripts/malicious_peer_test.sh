@@ -21,8 +21,10 @@ CERT_DIR="${CERT_DIR:-$DEMO_DIR/certs}"
 TPID=""
 GPID=""
 BPID=""
+DPID=""
 
 cleanup() {
+  stop_pid "${DPID:-}"
   stop_pid "${BPID:-}"
   stop_pid "${GPID:-}"
   stop_pid "${TPID:-}"
@@ -68,23 +70,8 @@ if [[ "$TLS_ENABLED" == "1" || "$TLS_ENABLED" == "true" ]]; then
   TLS_NODE_ARGS=(--tls true --tls-verify-peer "$TLS_VERIFY_PEER" --cert-file "$CERT_DIR/node-cert.pem" --key-file "$CERT_DIR/node-key.pem" --ca-file "$CERT_DIR/ca-cert.pem")
 fi
 
-./bootstrap_server --host 127.0.0.1 --port "$TRACKER_PORT" --udp-port "$TRACKER_UDP_PORT" "${TLS_TRACKER_ARGS[@]}" > tracker.log 2>&1 &
+./bootstrap_server --host 127.0.0.1 --port "$TRACKER_PORT" --udp-port "$TRACKER_UDP_PORT" --auth-key "$AUTH_KEY" "${TLS_TRACKER_ARGS[@]}" > tracker.log 2>&1 &
 TPID=$!
-
-./p2p_node seed \
-  --file ./demo.bin \
-  --meta ./demo.p2pmeta \
-  --tracker 127.0.0.1:"$TRACKER_PORT" \
-  --tracker-udp-port "$TRACKER_UDP_PORT" \
-  --host 127.0.0.1 \
-  --advertise-ip 127.0.0.1 \
-  --port "$GOOD_PORT" \
-  --udp-port "$GOOD_UDP_PORT" \
-  --auth-key "$AUTH_KEY" \
-  --meta-secret "$META_SECRET" \
-  --corrupt-rate 0.0 \
-  "${TLS_NODE_ARGS[@]}" > seed_good.log 2>&1 &
-GPID=$!
 
 ./p2p_node seed \
   --file ./demo.bin \
@@ -101,7 +88,7 @@ GPID=$!
   "${TLS_NODE_ARGS[@]}" > seed_bad.log 2>&1 &
 BPID=$!
 
-sleep 2
+sleep 1
 
 ./p2p_node download \
   --meta ./demo.p2pmeta \
@@ -116,11 +103,49 @@ sleep 2
   --output-dir ./out \
   --auth-key "$AUTH_KEY" \
   --meta-secret "$META_SECRET" \
-  "${TLS_NODE_ARGS[@]}" > dl.log 2>&1
+  "${TLS_NODE_ARGS[@]}" > dl.log 2>&1 &
+DPID=$!
+
+sleep 2
+
+./p2p_node seed \
+  --file ./demo.bin \
+  --meta ./demo.p2pmeta \
+  --tracker 127.0.0.1:"$TRACKER_PORT" \
+  --tracker-udp-port "$TRACKER_UDP_PORT" \
+  --host 127.0.0.1 \
+  --advertise-ip 127.0.0.1 \
+  --port "$GOOD_PORT" \
+  --udp-port "$GOOD_UDP_PORT" \
+  --auth-key "$AUTH_KEY" \
+  --meta-secret "$META_SECRET" \
+  --corrupt-rate 0.0 \
+  "${TLS_NODE_ARGS[@]}" > seed_good.log 2>&1 &
+GPID=$!
+
+wait "$DPID"
+DPID=""
 
 cmp -s demo.bin out/demo.bin
 sha256sum demo.bin out/demo.bin
 
 grep -n "peer_failures" -n ./data/*/state.txt || true
+
+STATE_FILE="$(ls ./data/*/state.txt 2>/dev/null | head -n1 || true)"
+if [[ -z "$STATE_FILE" ]]; then
+  echo "state file not found after malicious peer test" >&2
+  exit 1
+fi
+FAIL_LINE="$(grep '^peer_failures=' "$STATE_FILE" | head -n1 | cut -d= -f2- || true)"
+if [[ -z "$FAIL_LINE" ]]; then
+  echo "peer_failures not found in state file: $STATE_FILE" >&2
+  exit 1
+fi
+BAD_NODE_ID="$(printf '%s\n' "$FAIL_LINE" | tr ';' '\n' | cut -d: -f1 | sort -t- -k3,3n | head -n1)"
+BAD_FAILURES="$(printf '%s\n' "$FAIL_LINE" | tr ';' '\n' | grep "^${BAD_NODE_ID}:" | head -n1 | cut -d: -f2 || true)"
+if [[ -z "$BAD_FAILURES" || "$BAD_FAILURES" -le 0 ]]; then
+  echo "expected bad peer failure count > 0, got '${BAD_FAILURES:-none}' (node=$BAD_NODE_ID)" >&2
+  exit 1
+fi
 
 echo "malicious peer test finished"
