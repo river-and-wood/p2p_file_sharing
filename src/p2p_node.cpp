@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <deque>
@@ -369,10 +370,12 @@ std::string make_auth_token(
 
 class NonceCache {
 public:
-    explicit NonceCache(std::int64_t ttl_sec) : ttl_sec_(std::max<std::int64_t>(10, ttl_sec)) {}
+    explicit NonceCache(std::int64_t ttl_sec, std::size_t max_entries = 200000)
+        : ttl_sec_(std::max<std::int64_t>(10, ttl_sec)),
+          max_entries_(std::max<std::size_t>(1000, max_entries)) {}
 
     bool allow_and_store(const std::string &nonce, std::int64_t ts_sec) {
-        if (nonce.empty()) {
+        if (nonce.empty() || nonce.size() > 128) {
             return false;
         }
         const std::int64_t now = p2p::unix_timestamp_sec();
@@ -384,6 +387,11 @@ public:
         auto it = seen_.find(nonce);
         if (it != seen_.end()) {
             return false;
+        }
+        while (seen_.size() >= max_entries_ && !order_.empty()) {
+            const auto victim = order_.front();
+            order_.pop_front();
+            seen_.erase(victim);
         }
         seen_[nonce] = now;
         order_.push_back(nonce);
@@ -408,6 +416,7 @@ private:
     }
 
     std::int64_t ttl_sec_;
+    std::size_t max_entries_;
     std::mutex mu_;
     std::unordered_map<std::string, std::int64_t> seen_;
     std::deque<std::string> order_;
@@ -622,13 +631,20 @@ public:
         if (worker_.joinable()) {
             worker_.join();
         }
+        join_all_workers();
         p2p::free_ssl_ctx(tls_ctx_);
         tls_ctx_ = nullptr;
     }
 
 private:
+    struct WorkerRec {
+        std::thread th;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+
     void accept_loop() {
         while (!stop_.load()) {
+            reap_finished_workers();
             sockaddr_in caddr{};
             socklen_t clen = sizeof(caddr);
             int cfd = accept(lfd_, reinterpret_cast<sockaddr *>(&caddr), &clen);
@@ -639,22 +655,76 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 continue;
             }
-            if (active_connections_.load(std::memory_order_relaxed) >= max_connections_) {
-                p2p::close_fd(cfd);
+            {
+                std::lock_guard<std::mutex> lk(active_mu_);
+                if (active_connections_ >= max_connections_) {
+                    p2p::close_fd(cfd);
+                    continue;
+                }
+                active_connections_ += 1;
+            }
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            WorkerRec rec;
+            rec.done = done;
+            rec.th = std::thread([this, cfd, done]() {
+                handle_client(cfd);
+                done->store(true, std::memory_order_release);
+            });
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            workers_.push_back(std::move(rec));
+        }
+    }
+
+    void set_connection_timeout(int cfd) {
+        timeval tv{};
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+
+    void finish_connection() {
+        std::lock_guard<std::mutex> lk(active_mu_);
+        if (active_connections_ > 0) {
+            active_connections_ -= 1;
+        }
+    }
+
+    void reap_finished_workers() {
+        std::lock_guard<std::mutex> lk(workers_mu_);
+        for (auto it = workers_.begin(); it != workers_.end();) {
+            if (!it->done->load(std::memory_order_acquire)) {
+                ++it;
                 continue;
             }
-            active_connections_.fetch_add(1, std::memory_order_relaxed);
-            std::thread([this, cfd]() { handle_client(cfd); }).detach();
+            if (it->th.joinable()) {
+                it->th.join();
+            }
+            it = workers_.erase(it);
+        }
+    }
+
+    void join_all_workers() {
+        std::deque<WorkerRec> local;
+        {
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            local.swap(workers_);
+        }
+        for (auto &w : local) {
+            if (w.th.joinable()) {
+                w.th.join();
+            }
         }
     }
 
     void handle_client(int cfd) {
+        set_connection_timeout(cfd);
         SSL *ssl = nullptr;
         if (tls_options_.enabled) {
             ssl = p2p::tls_accept(cfd, tls_ctx_);
             if (ssl == nullptr) {
                 p2p::close_fd(cfd);
-                active_connections_.fetch_sub(1, std::memory_order_relaxed);
+                finish_connection();
                 return;
             }
         }
@@ -685,7 +755,7 @@ private:
         }
         p2p::close_ssl(ssl);
         p2p::close_fd(cfd);
-        active_connections_.fetch_sub(1, std::memory_order_relaxed);
+        finish_connection();
     }
 
     Runtime *runtime_;
@@ -695,7 +765,10 @@ private:
     TlsOptions tls_options_;
     SSL_CTX *tls_ctx_{nullptr};
     int lfd_{-1};
-    std::atomic<int> active_connections_{0};
+    std::mutex workers_mu_;
+    std::deque<WorkerRec> workers_;
+    std::mutex active_mu_;
+    int active_connections_{0};
     std::atomic<bool> stop_{false};
     std::thread worker_;
 };
@@ -727,11 +800,18 @@ public:
         if (worker_.joinable()) {
             worker_.join();
         }
+        join_all_workers();
     }
 
 private:
+    struct WorkerRec {
+        std::thread th;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+
     void accept_loop() {
         while (!stop_.load()) {
+            reap_finished_workers();
             sockaddr_in caddr{};
             socklen_t clen = sizeof(caddr);
             int cfd = accept(lfd_, reinterpret_cast<sockaddr *>(&caddr), &clen);
@@ -742,7 +822,61 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 continue;
             }
-            std::thread([this, cfd]() { handle_client(cfd); }).detach();
+            {
+                std::lock_guard<std::mutex> lk(active_mu_);
+                active_connections_ += 1;
+            }
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            WorkerRec rec;
+            rec.done = done;
+            rec.th = std::thread([this, cfd, done]() {
+                handle_client(cfd);
+                done->store(true, std::memory_order_release);
+            });
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            workers_.push_back(std::move(rec));
+        }
+    }
+
+    void set_connection_timeout(int cfd) {
+        timeval tv{};
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+
+    void finish_connection() {
+        std::lock_guard<std::mutex> lk(active_mu_);
+        if (active_connections_ > 0) {
+            active_connections_ -= 1;
+        }
+    }
+
+    void reap_finished_workers() {
+        std::lock_guard<std::mutex> lk(workers_mu_);
+        for (auto it = workers_.begin(); it != workers_.end();) {
+            if (!it->done->load(std::memory_order_acquire)) {
+                ++it;
+                continue;
+            }
+            if (it->th.joinable()) {
+                it->th.join();
+            }
+            it = workers_.erase(it);
+        }
+    }
+
+    void join_all_workers() {
+        std::deque<WorkerRec> local;
+        {
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            local.swap(workers_);
+        }
+        for (auto &w : local) {
+            if (w.th.joinable()) {
+                w.th.join();
+            }
         }
     }
 
@@ -767,9 +901,11 @@ private:
     }
 
     void handle_client(int cfd) {
+        set_connection_timeout(cfd);
         std::string line;
         if (!p2p::recv_line(cfd, line, 32 * 1024)) {
             p2p::close_fd(cfd);
+            finish_connection();
             return;
         }
         std::istringstream iss(line);
@@ -794,12 +930,17 @@ private:
         resp << body;
         send(cfd, resp.str().data(), resp.str().size(), 0);
         p2p::close_fd(cfd);
+        finish_connection();
     }
 
     Runtime *runtime_;
     std::string host_;
     int port_;
     int lfd_{-1};
+    std::mutex workers_mu_;
+    std::deque<WorkerRec> workers_;
+    std::mutex active_mu_;
+    int active_connections_{0};
     std::atomic<bool> stop_{false};
     std::thread worker_;
 };
@@ -882,6 +1023,11 @@ public:
         return std::make_pair(public_udp_ip_, public_udp_port_);
     }
 
+    void set_stun_token(const std::string &token) {
+        std::lock_guard<std::mutex> lk(token_mu_);
+        stun_token_ = token;
+    }
+
     void send_punch(const std::string &ip, int udp_port) {
         if (sfd_ < 0 || udp_port <= 0) {
             return;
@@ -905,13 +1051,21 @@ private:
         if (sfd_ < 0 || tracker_udp_port_ <= 0 || tracker_udp_ip_.empty()) {
             return;
         }
+        std::string token;
+        {
+            std::lock_guard<std::mutex> lk(token_mu_);
+            token = stun_token_;
+        }
+        if (token.empty()) {
+            return;
+        }
         sockaddr_in dst{};
         dst.sin_family = AF_INET;
         dst.sin_port = htons(static_cast<std::uint16_t>(tracker_udp_port_));
         if (inet_pton(AF_INET, tracker_udp_ip_.c_str(), &dst.sin_addr) != 1) {
             return;
         }
-        const std::string msg = "STUN_REQUEST " + node_id_;
+        const std::string msg = "STUN_REQUEST " + node_id_ + " " + token;
         std::lock_guard<std::mutex> lk(send_mu_);
         sendto(sfd_, msg.data(), msg.size(), 0, reinterpret_cast<sockaddr *>(&dst), sizeof(dst));
     }
@@ -967,6 +1121,8 @@ private:
     std::thread worker_;
     std::thread stun_worker_;
     std::mutex send_mu_;
+    mutable std::mutex token_mu_;
+    std::string stun_token_;
     mutable std::mutex public_mu_;
     std::string public_udp_ip_;
     int public_udp_port_{0};
@@ -990,12 +1146,28 @@ public:
     bool register_peer(const std::string &id, const std::string &ip, int port, int udp_port, const std::vector<std::string> &files) {
         std::string files_csv = p2p::join(files, ',');
         auto resp = rpc("REGISTER " + id + " " + ip + " " + std::to_string(port) + " " + files_csv + " " + std::to_string(udp_port));
-        return resp.rfind("OK", 0) == 0;
+        std::istringstream iss(resp);
+        std::string tag;
+        std::string token;
+        iss >> tag >> token;
+        if (tag != "OK") {
+            return false;
+        }
+        if (!token.empty()) {
+            std::lock_guard<std::mutex> lk(token_mu_);
+            stun_token_ = token;
+        }
+        return true;
     }
 
     bool ping(const std::string &id) {
         auto resp = rpc("PING " + id);
         return resp.rfind("OK", 0) == 0;
+    }
+
+    std::string stun_token_copy() const {
+        std::lock_guard<std::mutex> lk(token_mu_);
+        return stun_token_;
     }
 
     std::vector<PeerEndpoint> get_peers(const std::string &exclude_id, const std::string &meta_id, int limit) {
@@ -1072,6 +1244,8 @@ private:
     int port_;
     bool tls_enabled_{false};
     SSL_CTX *tls_client_ctx_{nullptr};
+    mutable std::mutex token_mu_;
+    std::string stun_token_;
 };
 
 struct DownloadConfig {
@@ -1521,7 +1695,7 @@ void register_tracker_with_retry(
 TlsOptions parse_tls_options(const ParsedArgs &args) {
     TlsOptions tls;
     tls.enabled = parse_bool_str(get_opt(args, "--tls", "false"));
-    tls.verify_peer = parse_bool_str(get_opt(args, "--tls-verify-peer", "false"));
+    tls.verify_peer = parse_bool_str(get_opt(args, "--tls-verify-peer", "true"));
     tls.cert_file = get_opt(args, "--cert-file", "");
     tls.key_file = get_opt(args, "--key-file", "");
     tls.ca_file = get_opt(args, "--ca-file", "");
@@ -1593,6 +1767,9 @@ void run_seed(const ParsedArgs &args) {
     std::size_t upload_rate = static_cast<std::size_t>(get_opt_int(args, "--upload-rate", 5 * 1024 * 1024));
     std::string auth_key = get_opt(args, "--auth-key", "");
     std::string meta_secret = get_opt(args, "--meta-secret", "");
+    if (auth_key.empty()) {
+        throw std::runtime_error("seed requires non-empty --auth-key");
+    }
 
     if (!verify_metadata_signature(meta, meta_secret)) {
         throw std::runtime_error("metadata signature verify failed");
@@ -1630,6 +1807,7 @@ void run_seed(const ParsedArgs &args) {
 
     TrackerClient tracker(tracker_ip, tracker_port, tls_options.enabled, tls_client_ctx.get());
     register_tracker_with_retry(tracker, node_id, advertise_ip, port, udp_port, meta.meta_id);
+    nat_service.set_stun_token(tracker.stun_token_copy());
 
     std::atomic<bool> stop{false};
     std::thread hb([&]() {
@@ -1638,6 +1816,7 @@ void run_seed(const ParsedArgs &args) {
             try {
                 tracker.register_peer(node_id, advertise_ip, port, udp_port, {meta.meta_id});
                 tracker.ping(node_id);
+                nat_service.set_stun_token(tracker.stun_token_copy());
             } catch (...) {
             }
             if (auto ep = nat_service.public_endpoint(); ep.has_value()) {
@@ -1703,6 +1882,9 @@ void run_download(const ParsedArgs &args) {
     std::string auth_key = get_opt(args, "--auth-key", "");
     std::string meta_secret = get_opt(args, "--meta-secret", "");
     auto tls_options = parse_tls_options(args);
+    if (auth_key.empty()) {
+        throw std::runtime_error("download requires non-empty --auth-key");
+    }
 
     auto [tracker_ip, tracker_port] = require_tracker(args);
     int tracker_udp_port = get_opt_int(args, "--tracker-udp-port", tracker_port);
@@ -1740,6 +1922,7 @@ void run_download(const ParsedArgs &args) {
 
     TrackerClient tracker(tracker_ip, tracker_port, tls_options.enabled, tls_client_ctx.get());
     register_tracker_with_retry(tracker, node_id, advertise_ip, port, udp_port, meta.meta_id);
+    nat_service.set_stun_token(tracker.stun_token_copy());
 
     std::atomic<bool> hb_stop{false};
     std::thread hb([&]() {
@@ -1748,6 +1931,7 @@ void run_download(const ParsedArgs &args) {
             try {
                 tracker.register_peer(node_id, advertise_ip, port, udp_port, {meta.meta_id});
                 tracker.ping(node_id);
+                nat_service.set_stun_token(tracker.stun_token_copy());
             } catch (...) {
             }
             if (auto ep = nat_service.public_endpoint(); ep.has_value()) {
@@ -1849,8 +2033,8 @@ void run_status(const ParsedArgs &args) {
 void print_usage() {
     std::cout << "Usage:\n";
     std::cout << "  p2p_node create-meta --file <path> [--chunk-size 262144] [--out <meta>] [--meta-secret <secret>]\n";
-    std::cout << "  p2p_node seed --file <path> [--meta <meta>] [--tracker 127.0.0.1:6881] [--tracker-udp-port 6881] [--host 0.0.0.0] [--advertise-ip 127.0.0.1] [--port 6882] [--udp-port 6882] [--stats-port 8080] [--max-connections 256] [--auth-key <key>] [--meta-secret <secret>] [--corrupt-rate 0.0] [--tls true] [--tls-verify-peer false] [--cert-file cert.pem] [--key-file key.pem] [--ca-file ca.pem]\n";
-    std::cout << "  p2p_node download --meta <meta> [--tracker 127.0.0.1:6881] [--tracker-udp-port 6881] [--workers 4] [--idle-timeout 45] [--port 6883] [--udp-port 6883] [--stay] [--stats-port 8081] [--max-connections 256] [--auth-key <key>] [--meta-secret <secret>] [--tls true] [--tls-verify-peer false] [--cert-file cert.pem] [--key-file key.pem] [--ca-file ca.pem]\n";
+    std::cout << "  p2p_node seed --file <path> [--meta <meta>] [--tracker 127.0.0.1:6881] [--tracker-udp-port 6881] [--host 0.0.0.0] [--advertise-ip 127.0.0.1] [--port 6882] [--udp-port 6882] [--stats-port 8080] [--max-connections 256] --auth-key <key> [--meta-secret <secret>] [--corrupt-rate 0.0] [--tls true] [--tls-verify-peer true] [--cert-file cert.pem] [--key-file key.pem] [--ca-file ca.pem]\n";
+    std::cout << "  p2p_node download --meta <meta> [--tracker 127.0.0.1:6881] [--tracker-udp-port 6881] [--workers 4] [--idle-timeout 45] [--port 6883] [--udp-port 6883] [--stay] [--stats-port 8081] [--max-connections 256] --auth-key <key> [--meta-secret <secret>] [--tls true] [--tls-verify-peer true] [--cert-file cert.pem] [--key-file key.pem] [--ca-file ca.pem]\n";
     std::cout << "  p2p_node status --meta <meta> [--data-dir .p2p]\n";
 }
 

@@ -11,7 +11,9 @@
 #include <chrono>
 #include <csignal>
 #include <ctime>
+#include <deque>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -27,8 +29,10 @@ struct PeerRecord {
     std::string ip;
     int port{0};
     int udp_port{0};
+    std::string observed_tcp_ip;
     std::string observed_udp_ip;
     int observed_udp_port{0};
+    std::string stun_token;
     std::unordered_set<std::string> files;
     std::time_t last_seen{0};
 };
@@ -46,6 +50,7 @@ public:
         const std::string &ip,
         int port,
         int udp_port,
+        const std::string &observed_tcp_ip,
         const std::vector<std::string> &files) {
         std::lock_guard<std::mutex> lk(mu_);
         auto &ref = peers_[id];
@@ -53,11 +58,17 @@ public:
         ref.ip = ip;
         ref.port = port;
         ref.udp_port = udp_port > 0 ? udp_port : port;
+        if (!observed_tcp_ip.empty()) {
+            ref.observed_tcp_ip = observed_tcp_ip;
+        }
         if (ref.observed_udp_ip.empty()) {
             ref.observed_udp_ip = ref.ip;
         }
         if (ref.observed_udp_port <= 0) {
             ref.observed_udp_port = ref.udp_port;
+        }
+        if (ref.stun_token.empty()) {
+            ref.stun_token = p2p::random_hex(16);
         }
         ref.files.clear();
         for (const auto &f : files) {
@@ -68,10 +79,13 @@ public:
         ref.last_seen = std::time(nullptr);
     }
 
-    bool observe_udp(const std::string &id, const std::string &udp_ip, int udp_port) {
+    bool observe_udp(const std::string &id, const std::string &stun_token, const std::string &udp_ip, int udp_port) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = peers_.find(id);
         if (it == peers_.end()) {
+            return false;
+        }
+        if (stun_token.empty() || it->second.stun_token != stun_token) {
             return false;
         }
         it->second.observed_udp_ip = udp_ip;
@@ -80,11 +94,23 @@ public:
         return true;
     }
 
-    bool ping(const std::string &id) {
+    std::string stun_token_of(const std::string &id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = peers_.find(id);
+        if (it == peers_.end()) {
+            return {};
+        }
+        return it->second.stun_token;
+    }
+
+    bool ping(const std::string &id, const std::string &observed_tcp_ip) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = peers_.find(id);
         if (it == peers_.end()) {
             return false;
+        }
+        if (!observed_tcp_ip.empty()) {
+            it->second.observed_tcp_ip = observed_tcp_ip;
         }
         it->second.last_seen = std::time(nullptr);
         return true;
@@ -146,6 +172,22 @@ void handle_client(
     std::atomic<int> &active_connections,
     bool tls_enabled,
     SSL_CTX *ssl_ctx) {
+    timeval tv{};
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    std::string remote_ip;
+    sockaddr_in peer_addr{};
+    socklen_t peer_len = sizeof(peer_addr);
+    if (getpeername(cfd, reinterpret_cast<sockaddr *>(&peer_addr), &peer_len) == 0) {
+        char peer_ip_buf[INET_ADDRSTRLEN] = {0};
+        if (inet_ntop(AF_INET, &peer_addr.sin_addr, peer_ip_buf, sizeof(peer_ip_buf)) != nullptr) {
+            remote_ip = peer_ip_buf;
+        }
+    }
+
     SSL *ssl = nullptr;
     if (tls_enabled) {
         ssl = p2p::tls_accept(cfd, ssl_ctx);
@@ -194,15 +236,16 @@ void handle_client(
                 udp_port = port;
             }
             auto files = p2p::split(files_csv, ',');
-            state.register_peer(id, ip, port, udp_port, files);
-            send_line_any("OK");
+            state.register_peer(id, ip, port, udp_port, remote_ip, files);
+            const auto token = state.stun_token_of(id);
+            send_line_any("OK " + token);
             continue;
         }
 
         if (cmd == "PING") {
             std::string id;
             iss >> id;
-            bool ok = state.ping(id);
+            bool ok = state.ping(id, remote_ip);
             send_line_any(ok ? "OK" : "ERR unknown peer");
             continue;
         }
@@ -342,7 +385,8 @@ void handle_udp(int ufd, TrackerState &state) {
         }
 
         std::string id;
-        iss >> id;
+        std::string token;
+        iss >> id >> token;
 
         char src_ip_buf[INET_ADDRSTRLEN] = {0};
         if (inet_ntop(AF_INET, &src.sin_addr, src_ip_buf, sizeof(src_ip_buf)) == nullptr) {
@@ -351,7 +395,9 @@ void handle_udp(int ufd, TrackerState &state) {
         const std::string src_ip(src_ip_buf);
         const int src_port = static_cast<int>(ntohs(src.sin_port));
         if (!id.empty()) {
-            state.observe_udp(id, src_ip, src_port);
+            if (!state.observe_udp(id, token, src_ip, src_port)) {
+                continue;
+            }
         }
 
         const std::string resp = "STUN_RESPONSE " + src_ip + " " + std::to_string(src_port);
@@ -413,8 +459,40 @@ int main(int argc, char **argv) {
         std::cout << '\n';
         std::atomic<int> active_connections{0};
         const int max_connections = std::max(1, opt.max_connections);
+        struct WorkerRec {
+            std::thread th;
+            std::shared_ptr<std::atomic<bool>> done;
+        };
+        std::mutex workers_mu;
+        std::deque<WorkerRec> workers;
+        auto reap_finished_workers = [&]() {
+            std::lock_guard<std::mutex> lk(workers_mu);
+            for (auto it = workers.begin(); it != workers.end();) {
+                if (!it->done->load(std::memory_order_acquire)) {
+                    ++it;
+                    continue;
+                }
+                if (it->th.joinable()) {
+                    it->th.join();
+                }
+                it = workers.erase(it);
+            }
+        };
+        auto join_all_workers = [&]() {
+            std::deque<WorkerRec> local;
+            {
+                std::lock_guard<std::mutex> lk(workers_mu);
+                local.swap(workers);
+            }
+            for (auto &w : local) {
+                if (w.th.joinable()) {
+                    w.th.join();
+                }
+            }
+        };
 
         while (!g_stop.load()) {
+            reap_finished_workers();
             sockaddr_in caddr{};
             socklen_t clen = sizeof(caddr);
             int cfd = accept(lfd, reinterpret_cast<sockaddr *>(&caddr), &clen);
@@ -430,13 +508,22 @@ int main(int argc, char **argv) {
                 continue;
             }
             active_connections.fetch_add(1, std::memory_order_relaxed);
-            std::thread(handle_client, cfd, std::ref(state), std::ref(active_connections), opt.tls, ssl_ctx).detach();
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            WorkerRec rec;
+            rec.done = done;
+            rec.th = std::thread([&, cfd, done]() {
+                handle_client(cfd, state, active_connections, opt.tls, ssl_ctx);
+                done->store(true, std::memory_order_release);
+            });
+            std::lock_guard<std::mutex> lk(workers_mu);
+            workers.push_back(std::move(rec));
         }
 
         p2p::close_fd(lfd);
         p2p::close_fd(ufd);
         cleaner.join();
         udp_worker.join();
+        join_all_workers();
         p2p::free_ssl_ctx(ssl_ctx);
         std::cout << "[tracker] stopped\n";
         return 0;

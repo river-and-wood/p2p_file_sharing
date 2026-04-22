@@ -6,6 +6,7 @@
 
 - `README_DEFENSE.md`：答辩版精简说明
 - `COMMIT_PLAN.md`：建议的提交切分与命令
+- `BUILD_ISSUES.md`：构建问题与修复记录
 
 ## 已实现模块
 
@@ -94,6 +95,12 @@ TLS_ENABLED=1 ./scripts/malicious_peer_test.sh
 ./scripts/regression_suite.sh
 ```
 
+可选指定端口基准，避免与本机服务冲突：
+
+```bash
+BASE_PORT=30000 ./scripts/regression_suite.sh
+```
+
 ## 快速演示（3~5 分钟）
 
 1. 启动 Tracker
@@ -168,7 +175,7 @@ curl http://127.0.0.1:8081/stats
 然后给 `bootstrap_server/seed/download` 都加上：
 
 ```bash
---tls true --tls-verify-peer false \
+--tls true --tls-verify-peer true \
 --cert-file ./certs/node-cert.pem \
 --key-file ./certs/node-key.pem \
 --ca-file ./certs/ca-cert.pem
@@ -196,13 +203,15 @@ UDP 打洞消息（节点间）：
 
 Tracker UDP STUN-like（节点与 Tracker）：
 
-- `STUN_REQUEST <node_id>`
+- `STUN_REQUEST <node_id> <stun_token>`
 - `STUN_RESPONSE <public_ip> <public_port>`
 
 `token = HMAC_SHA256(auth_key, meta_id|node_id|ts|nonce)`。  
 启用 `--tls true` 后，消息在 TLS 信道上传输。
 
 下载节点支持 `--idle-timeout`（秒），当长时间无进展会报错退出，避免在“无可用种子”场景下无限等待。
+`seed/download` 必须传入非空 `--auth-key`。  
+`--tls-verify-peer` 默认值为 `true`。
 
 ## 当前限制
 
